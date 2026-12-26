@@ -75,7 +75,10 @@ import {
 } from '@/utils/externalLinks';
 import { TelemetrySection } from '@/components/TelemetrySection';
 import { hasAccelerator } from '@/utils/gpuUtils';
+import { dynamicTaskUrl } from '@/utils/jobUrls';
 import { useLogStreamer } from '@/hooks/useLogStreamer';
+import { useContextDisplayNames } from '@/hooks/useContextDisplayNames';
+import { getInfraWithContextDisplayName } from '@/utils/infraUtils';
 import PropTypes from 'prop-types';
 
 function JobDetails({
@@ -91,6 +94,7 @@ function JobDetails({
   const { job: routeJobId, tab } = router.query;
   const jobId = overrideJobId ?? routeJobId;
   const [refreshTrigger, setRefreshTrigger] = useState(0);
+  const contextDisplayNames = useContextDisplayNames();
   // The job's rows and, from the same fetch, the rows of the jobs launched
   // from inside it (dynamic job group members). A dynamic task's page gets
   // its rows preloaded from the group's tree ([task].js) and fetches nothing.
@@ -107,10 +111,10 @@ function JobDetails({
     const row = jobData?.jobs?.find((j) => String(j.id) === String(jobId));
     if (row && row.root_job_id != null && row.dynamic_task_index != null) {
       router.replace(
-        `/jobs/${row.root_job_id}/${row.dynamic_task_index}${tab ? `?tab=${tab}` : ''}`
+        dynamicTaskUrl(row.root_job_id, row.dynamic_task_index, router.query)
       );
     }
-  }, [jobData, jobId, taskContext, overrideJobId, router, tab]);
+  }, [jobData, jobId, taskContext, overrideJobId, router]);
   // Jobs launched from inside this job (dynamic job group members), one
   // entry per job with its rows, in submission order.
   const launchedJobs = useMemo(() => {
@@ -134,6 +138,7 @@ function JobDetails({
       infra: rows[0].infra,
       full_infra: rows[0].full_infra,
       cloud: rows[0].cloud,
+      region: rows[0].region,
       requested_resources: rows[0].requested_resources,
       resources_str: rows[0].resources_str,
       resources_str_full: rows[0].resources_str_full,
@@ -396,6 +401,11 @@ function JobDetails({
       }
     : null;
 
+  // Job-level status (for job groups, derived across primary tasks).
+  const jobStatus = isMultiTask
+    ? computeJobGroupStatus(allTasks)
+    : detailJobData?.status;
+
   // What the Logs card streams: a dynamic task streams its own managed job
   // (all of its tasks); otherwise the selected task of this job.
   const logsJobData = selectedDynamicJob
@@ -477,6 +487,23 @@ function JobDetails({
                 <CircularProgress size={15} className="mt-0" />
                 <span className="ml-2 text-content-tertiary">Loading...</span>
               </div>
+            )}
+            {detailJobData && (
+              <PluginSlot
+                name="jobs.detail.actions"
+                context={{
+                  jobId: parseInt(Array.isArray(jobId) ? jobId[0] : jobId),
+                  jobName: detailJobData.name,
+                  jobStatus,
+                  // Every task's status: for a job group, jobStatus follows
+                  // the primary tasks only, while auxiliary tasks may still
+                  // be running.
+                  taskStatuses: allTasks.map((t) => t.status),
+                  isTask: !!taskContext,
+                  onRefresh: handleManualRefresh,
+                }}
+                wrapperClassName="contents"
+              />
             )}
             <Tooltip content="Refresh" className="text-muted-foreground">
               <button
@@ -613,27 +640,10 @@ function JobDetails({
                                 {formatDuration(task.job_duration)}
                               </TableCell>
                               <TableCell className="whitespace-nowrap">
-                                {task.infra && task.infra !== '-' ? (
-                                  <NonCapitalizedTooltip
-                                    content={task.full_infra || task.infra}
-                                    className="text-sm text-muted-foreground"
-                                  >
-                                    <span>
-                                      {task.cloud ||
-                                        task.infra.split('(')[0].trim()}
-                                      {task.infra.includes('(') && (
-                                        <span className="text-content-tertiary">
-                                          {' ' +
-                                            task.infra.substring(
-                                              task.infra.indexOf('(')
-                                            )}
-                                        </span>
-                                      )}
-                                    </span>
-                                  </NonCapitalizedTooltip>
-                                ) : (
-                                  <span>-</span>
-                                )}
+                                <InfraLabel
+                                  item={task}
+                                  contextDisplayNames={contextDisplayNames}
+                                />
                               </TableCell>
                               <TableCell>
                                 <NonCapitalizedTooltip
@@ -734,27 +744,10 @@ function JobDetails({
                                 {formatDuration(job.job_duration)}
                               </TableCell>
                               <TableCell className="whitespace-nowrap">
-                                {job.infra && job.infra !== '-' ? (
-                                  <NonCapitalizedTooltip
-                                    content={job.full_infra || job.infra}
-                                    className="text-sm text-muted-foreground"
-                                  >
-                                    <span>
-                                      {job.cloud ||
-                                        job.infra.split('(')[0].trim()}
-                                      {job.infra.includes('(') && (
-                                        <span className="text-content-tertiary">
-                                          {' ' +
-                                            job.infra.substring(
-                                              job.infra.indexOf('(')
-                                            )}
-                                        </span>
-                                      )}
-                                    </span>
-                                  </NonCapitalizedTooltip>
-                                ) : (
-                                  <span>-</span>
-                                )}
+                                <InfraLabel
+                                  item={job}
+                                  contextDisplayNames={contextDisplayNames}
+                                />
                               </TableCell>
                               <TableCell>
                                 <NonCapitalizedTooltip
@@ -984,6 +977,8 @@ function JobDetails({
                 }
                 storageKey={TELEMETRY_EXPANDED_KEY}
                 hasGpu={hasAccelerator(telemetryTask?.accelerators)}
+                jobStartAt={telemetryTask?.start_at}
+                jobEndAt={telemetryTask?.end_at}
                 noMetricsMessage={
                   telemetryTask?.pool
                     ? 'Telemetry is not available for pool jobs.'
@@ -1085,6 +1080,43 @@ function JobDetails({
     </>
   );
 }
+
+// The Infra cell of the tasks and launched jobs tables. A Kubernetes context
+// is shown by its display name, if it has one, as in the jobs table.
+function InfraLabel({ item, contextDisplayNames }) {
+  if (!item.infra || item.infra === '-') {
+    return <span>-</span>;
+  }
+  const { infra, fullInfra } = getInfraWithContextDisplayName(
+    item,
+    contextDisplayNames
+  );
+  return (
+    <NonCapitalizedTooltip
+      content={fullInfra}
+      className="text-sm text-muted-foreground"
+    >
+      <span>
+        {item.cloud || item.infra.split('(')[0].trim()}
+        {infra.includes('(') && (
+          <span className="text-content-tertiary">
+            {' ' + infra.substring(infra.indexOf('('))}
+          </span>
+        )}
+      </span>
+    </NonCapitalizedTooltip>
+  );
+}
+
+InfraLabel.propTypes = {
+  item: PropTypes.shape({
+    infra: PropTypes.string,
+    full_infra: PropTypes.string,
+    cloud: PropTypes.string,
+    region: PropTypes.string,
+  }).isRequired,
+  contextDisplayNames: PropTypes.object,
+};
 
 function ControllerLogsSection({
   jobId,
@@ -1243,6 +1275,7 @@ function JobDetailsContent({
   selectedNode = 'all',
   onNodesExtracted = null,
 }) {
+  const contextDisplayNames = useContextDisplayNames();
   const [expandedYamlDocs, setExpandedYamlDocs] = useState({});
   const [showFullYaml, setShowFullYaml] = useState(false);
 
@@ -1753,19 +1786,23 @@ function JobDetailsContent({
   ];
   // Also passed to the infra slot as `defaultContent`, so a plugin can
   // return it unchanged for jobs it does not restyle.
+  // A Kubernetes context is shown by its display name, if it has one, as in
+  // the jobs table.
+  const { infra: shownInfra, fullInfra: shownFullInfra } =
+    getInfraWithContextDisplayName(jobData, contextDisplayNames);
   const infraContent = isEmpty(jobData.infra) ? (
     dash
   ) : (
     <NonCapitalizedTooltip
-      content={jobData.full_infra || jobData.infra}
+      content={shownFullInfra}
       className="text-sm text-muted-foreground"
     >
       <span>
         <Link href="/infra" className="text-blue-fg hover:underline">
           {jobData.cloud || jobData.infra.split('(')[0].trim()}
         </Link>
-        {jobData.infra.includes('(') &&
-          ' ' + jobData.infra.substring(jobData.infra.indexOf('('))}
+        {shownInfra.includes('(') &&
+          ' ' + shownInfra.substring(shownInfra.indexOf('('))}
       </span>
     </NonCapitalizedTooltip>
   );

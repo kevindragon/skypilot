@@ -22,6 +22,7 @@ from typing import (Any, Dict, Iterator, List, Literal, Optional, Set, Tuple,
                     Union)
 import uuid
 
+from sky import exceptions
 from sky import models
 from sky import sky_logging
 from sky import skypilot_config
@@ -371,13 +372,55 @@ def set_user_password(user_id: str, password: str) -> bool:
         return result.rowcount > 0
 
 
+def _raise_user_id_conflict(session: orm.Session,
+                            user: models.User) -> typing.NoReturn:
+    existing_name = session.execute(
+        sqlalchemy.select(
+            user_table.c.name).where(user_table.c.id == user.id)).scalar()
+    session.rollback()
+    assert user.name is not None
+    raise exceptions.UserIdConflictError(user.id, existing_name, user.name)
+
+
+def _overwrite_guard(user: models.User, allow_rename: bool,
+                     incoming_name: typing.Any) -> typing.Any:
+    """WHERE limiting which existing row of the id the upsert may overwrite.
+
+    `kept` in add_or_update_user mirrors this rule; change both together.
+    """
+    if allow_rename and user.user_type == models.UserType.SYSTEM.value:
+        # The server's own rows: always restorable.
+        return None
+    same_name = user_table.c.name == incoming_name
+    if not allow_rename:
+        return same_name
+    # An unauthenticated client's id may be one a login assigned (`sky api
+    # login` saves it), so it may rename only rows no login created.
+    return sqlalchemy.or_(same_name, user_table.c.type.is_(None),
+                          user_table.c.type == models.UserType.SYSTEM.value)
+
+
 @metrics_lib.time_me
 def add_or_update_user(
     user: models.User,
     allow_duplicate_name: bool = True,
-    return_user: bool = False
+    return_user: bool = False,
+    allow_rename: bool = False,
 ) -> typing.Union[bool, typing.Tuple[bool, models.User]]:
     """Store the mapping from user hash to user name for display purposes.
+
+    Ids of authenticated users are derived from their names, so an existing
+    row with a different name is a hash collision, not the same user: it is
+    refused unless allow_rename. Rows written by unauthenticated requests may
+    carry another name (see allow_rename).
+    With allow_rename, a SYSTEM user (the server's own rows) renames any
+    row; any other user (the client-supplied identity of an unauthenticated
+    request) renames only untyped and SYSTEM rows, and otherwise leaves the
+    row as is and gets it back.
+
+    Raises:
+        exceptions.UserIdConflictError: the id exists under another name and
+            allow_rename is False.
 
     Returns:
         If return_user=False: bool (whether the user is newly added)
@@ -403,9 +446,17 @@ def add_or_update_user(
         row = session.execute(
             sqlalchemy.select(user_table).where(
                 user_table.c.id == user.id)).fetchone()
-        if (row is not None and row.name == user.name and
-            (not user.password or row.password == user.password) and
-            (not user.user_type or row.type == user.user_type)):
+        system = models.UserType.SYSTEM.value
+        # A rename `_overwrite_guard` would refuse also leaves the row as is;
+        # mirrors that rule, so change both together.
+        kept = (row is not None and allow_rename and
+                user.user_type != system and row.name != user.name and
+                row.type not in (None, system))
+        if row is not None and (
+                kept or
+            (row.name == user.name and
+             (not user.password or row.password == user.password) and
+             (not user.user_type or row.type == user.user_type))):
             if return_user:
                 return False, models.User(
                     id=row.id,
@@ -457,11 +508,17 @@ def add_or_update_user(
                 update_values = {user_table.c.name: user.name}
                 if user.password:
                     update_values[user_table.c.password] = user.password
+                # Never clear a type: NULL marks a user who was never
+                # authenticated (see `permission.seed_new_user_role`).
                 if user.user_type:
                     update_values[user_table.c.type] = user.user_type
 
                 update_stmnt = sqlalchemy.update(user_table).where(
-                    user_table.c.id == user.id).values(update_values)
+                    user_table.c.id == user.id)
+                guard = _overwrite_guard(user, allow_rename, user.name)
+                if guard is not None:
+                    update_stmnt = update_stmnt.where(guard)
+                update_stmnt = update_stmnt.values(update_values)
                 if use_returning:
                     update_stmnt = update_stmnt.returning(
                         user_table.c.id,
@@ -475,6 +532,12 @@ def add_or_update_user(
                 result = session.execute(update_stmnt)
                 if use_returning:
                     row = result.fetchone()
+                    updated = row is not None
+                else:
+                    updated = result.rowcount > 0
+                if not updated and not allow_rename:
+                    # Also reached if the row was deleted after the insert.
+                    _raise_user_id_conflict(session, user)
 
             session.commit()
 
@@ -518,24 +581,38 @@ def add_or_update_user(
                 }
             else:
                 set_ = {user_table.c.name: user.name}
+            # Never clear a type; see the SQLite branch.
             if user.user_type:
                 set_[user_table.c.type] = user.user_type
+            # The WHERE leaves a row it refuses untouched and out of
+            # RETURNING.
             upsert_stmnt = insert_stmnt.on_conflict_do_update(
-                index_elements=[user_table.c.id], set_=set_).returning(
-                    user_table.c.id,
-                    user_table.c.name,
-                    user_table.c.password,
-                    user_table.c.created_at,
-                    user_table.c.type,
-                    user_table.c.preferred_workspace,
-                    # This will be True for INSERT, False for UPDATE
-                    sqlalchemy.literal_column('(xmax = 0)').label('was_inserted'
-                                                                 ))
+                index_elements=[user_table.c.id],
+                set_=set_,
+                where=_overwrite_guard(user, allow_rename,
+                                       insert_stmnt.excluded.name))
+            upsert_stmnt = upsert_stmnt.returning(
+                user_table.c.id,
+                user_table.c.name,
+                user_table.c.password,
+                user_table.c.created_at,
+                user_table.c.type,
+                user_table.c.preferred_workspace,
+                # This will be True for INSERT, False for UPDATE
+                sqlalchemy.literal_column('(xmax = 0)').label('was_inserted'))
 
             result = session.execute(upsert_stmnt)
             row = result.fetchone()
-
-            was_inserted = bool(row.was_inserted) if row else False
+            if row is None:
+                if not allow_rename:
+                    _raise_user_id_conflict(session, user)
+                # Left as is: return the stored row.
+                row = session.execute(
+                    sqlalchemy.select(user_table).where(
+                        user_table.c.id == user.id)).fetchone()
+                was_inserted = False
+            else:
+                was_inserted = bool(row.was_inserted)
             session.commit()
 
             if return_user:
@@ -747,8 +824,12 @@ def add_or_update_cluster(cluster_name: str,
                 # pylint: disable-next=import-outside-toplevel
                 from sky.utils import instance_links as instance_links_utils
                 try:
+                    # Instances are tagged with the name on the cloud, which
+                    # differs from the display name when it is truncated.
                     generated = instance_links_utils.generate_instance_links(
-                        ci, cluster_name)
+                        ci,
+                        getattr(cluster_handle, 'cluster_name_on_cloud',
+                                cluster_name))
                     if generated:
                         instance_links = generated
                 except Exception as e:  # pylint: disable=broad-except
@@ -2518,8 +2599,10 @@ def get_clusters(
     user_hashes_filter: Optional[Set[str]] = None,
     cluster_names: Optional[List[str]] = None,
     summary_response: bool = False,
+    limit: Optional[int] = None,
+    after: Optional[Tuple[int, str]] = None,
 ) -> List[Dict[str, Any]]:
-    """Get clusters from the database.
+    """Get clusters from the database, newest launch first.
 
     Args:
         exclude_managed_clusters: If True, exclude clusters that have
@@ -2530,6 +2613,9 @@ def get_clusters(
             that has user_hash field set to one of the values.
         cluster_names: If specified, only include clusters
             that has name field set to one of the values.
+        limit: If specified, return at most this many clusters.
+        after: If specified, only clusters after this (launched_at, name) in
+            the order returned.
     """
     # is a cluster has a null user_hash,
     # we treat it as belonging to the current user.
@@ -2583,7 +2669,17 @@ def get_clusters(
                     cluster_table.c.user_hash.in_(user_hashes_filter))
         if cluster_names is not None:
             query = query.filter(cluster_table.c.name.in_(cluster_names))
-        query = query.order_by(sqlalchemy.desc(cluster_table.c.launched_at))
+        launched_at = sqlalchemy.func.coalesce(cluster_table.c.launched_at, 0)
+        if after is not None:
+            after_launched_at, after_name = after
+            query = query.filter(
+                sqlalchemy.or_(
+                    launched_at < after_launched_at,
+                    sqlalchemy.and_(launched_at == after_launched_at,
+                                    cluster_table.c.name > after_name)))
+        query = query.order_by(launched_at.desc(), cluster_table.c.name.asc())
+        if limit is not None:
+            query = query.limit(limit)
         rows = query.all()
     records = []
 
@@ -2920,9 +3016,32 @@ def get_cached_enabled_clouds(cloud_capability: 'cloud.CloudCapability',
     with orm.Session(engine) as session:
         row = session.query(config_table).filter_by(
             key=_get_enabled_clouds_key(cloud_capability, workspace)).first()
-    ret = []
-    if row:
-        ret = json.loads(row.value)
+    return _parse_enabled_clouds(row.value if row else None)
+
+
+@metrics_lib.time_me
+def get_cached_enabled_clouds_batch(
+        cloud_capability: 'cloud.CloudCapability',
+        workspaces: List[str]) -> Dict[str, List['clouds.Cloud']]:
+    """Same as `get_cached_enabled_clouds`, for many workspaces in one query."""
+    # Resolve the per-user key suffix once: it reads the whole config.
+    suffix = _config_key_user_suffix()
+    key_to_workspace = {
+        _ENABLED_CLOUDS_KEY_PREFIX + ws + '_' + cloud_capability.value + suffix:
+        ws for ws in workspaces
+    }
+    values: Dict[str, Optional[str]] = {}
+    if key_to_workspace:
+        engine = _db_manager.get_engine()
+        with orm.Session(engine) as session:
+            rows = session.query(config_table).filter(
+                config_table.c.key.in_(list(key_to_workspace))).all()
+        values = {key_to_workspace[row.key]: row.value for row in rows}
+    return {ws: _parse_enabled_clouds(values.get(ws)) for ws in workspaces}
+
+
+def _parse_enabled_clouds(value: Optional[str]) -> List['clouds.Cloud']:
+    ret = json.loads(value) if value else []
     enabled_clouds: List['clouds.Cloud'] = []
     for c in ret:
         try:
@@ -2971,11 +3090,14 @@ def _slurm_submit_as_user_enabled() -> bool:
         for config in cluster_configs.values())
 
 
-def _scope_config_key_to_user(key: str) -> str:
+def _config_key_user_suffix() -> str:
     if not _slurm_submit_as_user_enabled():
-        return key
-    user_id = common_utils.get_current_user().id
-    return f'{key}_{user_id}'
+        return ''
+    return f'_{common_utils.get_current_user().id}'
+
+
+def _scope_config_key_to_user(key: str) -> str:
+    return key + _config_key_user_suffix()
 
 
 def _get_enabled_clouds_key(cloud_capability: 'cloud.CloudCapability',
@@ -3103,7 +3225,9 @@ def get_allowed_clouds(workspace: str) -> List[str]:
             key=_get_allowed_clouds_key(workspace)).first()
     if row:
         return json.loads(row.value)
-    return []
+    # Nothing recorded yet: return the stale marker (sky.check), which unlike
+    # `[]` matches no config, so the next read refreshes.
+    return ['<stale>']
 
 
 @metrics_lib.time_me
@@ -3128,7 +3252,9 @@ def set_allowed_clouds(allowed_clouds: List[str], workspace: str) -> None:
 
 
 def _get_allowed_clouds_key(workspace: str) -> str:
-    return _ALLOWED_CLOUDS_KEY_PREFIX + workspace
+    # Per user like the enabled clouds rows: one user's refresh must not mark
+    # the config as applied for another user's rows.
+    return _scope_config_key_to_user(_ALLOWED_CLOUDS_KEY_PREFIX + workspace)
 
 
 @metrics_lib.time_me
@@ -3294,14 +3420,17 @@ def _storage_record_from_row(row: Any) -> Dict[str, Any]:
 
 
 @metrics_lib.time_me
-def get_storage(
-        workspaces_filter: Optional[Set[str]] = None) -> List[Dict[str, Any]]:
+def get_storage(workspaces_filter: Optional[Set[str]] = None,
+                limit: Optional[int] = None,
+                after_name: Optional[str] = None) -> List[Dict[str, Any]]:
     """Gets storage records, optionally limited to some workspaces.
 
     Args:
         workspaces_filter: If given, only storage in these workspaces is
             returned. An empty set therefore returns nothing, while None
             means the whole table.
+        limit: If given, return at most this many records, by name.
+        after_name: If given, only storage named after this.
     """
     engine = _db_manager.get_engine()
     with orm.Session(engine) as session:
@@ -3309,6 +3438,10 @@ def get_storage(
         if workspaces_filter is not None:
             query = query.filter(
                 storage_table.c.workspace.in_(list(workspaces_filter)))
+        if after_name is not None:
+            query = query.filter(storage_table.c.name > after_name)
+        if limit is not None:
+            query = query.order_by(storage_table.c.name).limit(limit)
         rows = query.all()
     return [_storage_record_from_row(row) for row in rows]
 
@@ -3372,8 +3505,13 @@ def _query_volumes(
     is_ephemeral: Optional[bool],
     workspaces_filter: Optional[Set[str]],
     volume_names: Optional[List[str]],
+    limit: Optional[int] = None,
+    after_name: Optional[str] = None,
 ) -> List[Any]:
-    """Rows of `columns` for the volumes every given filter allows."""
+    """Rows of `columns` for the volumes every given filter allows.
+
+    With `limit`, at most that many rows, by name.
+    """
     engine = _db_manager.get_engine()
 
     def filtered(session: 'orm.Session') -> Any:
@@ -3383,12 +3521,19 @@ def _query_volumes(
         if workspaces_filter is not None:
             query = query.filter(
                 volume_table.c.workspace.in_(workspaces_filter))
+        if after_name is not None:
+            query = query.filter(volume_table.c.name > after_name)
         return query
+
+    def page(query: Any) -> Any:
+        if limit is None:
+            return query
+        return query.order_by(volume_table.c.name).limit(limit)
 
     rows: List[Any] = []
     with orm.Session(engine) as session:
         if volume_names is None:
-            rows = filtered(session).all()
+            rows = page(filtered(session)).all()
         else:
             # Chunk the IN list for the same reason as
             # get_volumes_from_names: SQLite caps bound parameters and
@@ -3398,8 +3543,12 @@ def _query_volumes(
                 batch = volume_names[offset:offset +
                                      _CLUSTER_IN_QUERY_CHUNK_SIZE]
                 rows.extend(
-                    filtered(session).filter(
-                        volume_table.c.name.in_(batch)).all())
+                    page(
+                        filtered(session).filter(
+                            volume_table.c.name.in_(batch))).all())
+            if limit is not None:
+                # Each batch is a page of its own.
+                rows = sorted(rows, key=lambda row: row.name)[:limit]
     return rows
 
 
@@ -3408,6 +3557,8 @@ def get_volumes(
     is_ephemeral: Optional[bool] = None,
     workspaces_filter: Optional[Set[str]] = None,
     volume_names: Optional[List[str]] = None,
+    limit: Optional[int] = None,
+    after_name: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
     """Get volumes from the database.
 
@@ -3423,10 +3574,13 @@ def get_volumes(
         volume_names: If specified, only include volumes with these names.
             An empty list therefore matches nothing, while None means "do not
             filter by name". Names with no row are simply absent.
+        limit: If specified, return at most this many volumes, by name.
+        after_name: If specified, only volumes named after this.
     """
     return [
-        _volume_record_from_row(row) for row in _query_volumes(
-            [volume_table], is_ephemeral, workspaces_filter, volume_names)
+        _volume_record_from_row(row) for row in
+        _query_volumes([volume_table], is_ephemeral, workspaces_filter,
+                       volume_names, limit, after_name)
     ]
 
 
@@ -3451,20 +3605,32 @@ def get_volume_names(
 def get_volume_owners(
     is_ephemeral: Optional[bool] = None,
     workspaces_filter: Optional[Set[str]] = None,
+    with_handle: bool = False,
 ) -> List[Dict[str, Any]]:
     """Name, workspace and user_hash of each volume the filters allow.
 
-    Like `get_volume_names`, it skips unpickling the handle, so a corrupt
-    handle cannot fail the caller.
+    A corrupt handle cannot fail the caller: without `with_handle` the handle
+    is not read, and with it a handle that fails to unpickle is None.
     """
     columns = [
         volume_table.c.name, volume_table.c.workspace, volume_table.c.user_hash
     ]
-    return [{
-        'name': row.name,
-        'workspace': row.workspace,
-        'user_hash': row.user_hash,
-    } for row in _query_volumes(columns, is_ephemeral, workspaces_filter, None)]
+    if with_handle:
+        columns.append(volume_table.c.handle)
+    owners = []
+    for row in _query_volumes(columns, is_ephemeral, workspaces_filter, None):
+        owner = {
+            'name': row.name,
+            'workspace': row.workspace,
+            'user_hash': row.user_hash,
+        }
+        if with_handle:
+            try:
+                owner['handle'] = pickle.loads(row.handle)
+            except Exception:  # pylint: disable=broad-except
+                owner['handle'] = None
+        owners.append(owner)
+    return owners
 
 
 @metrics_lib.time_me
@@ -3762,18 +3928,43 @@ def add_service_account_token(token_id: str,
 
 
 @metrics_lib.time_me
+def get_defining_service_account_token(
+        service_account_user_id: str) -> Optional[Dict[str, Any]]:
+    """The token row that created a service account, if it still exists.
+
+    Other rows can carry the same service account id: the tokens of managed
+    jobs the service account launched, whose creator is the account itself.
+    """
+    engine = _db_manager.get_engine()
+    with orm.Session(engine) as session:
+        row = session.query(service_account_token_table).filter(
+            service_account_token_table.c.service_account_user_id ==
+            service_account_user_id,
+            service_account_token_table.c.creator_user_hash !=
+            service_account_user_id).order_by(
+                service_account_token_table.c.created_at).first()
+    if row is None:
+        return None
+    return {
+        'token_id': row.token_id,
+        'token_name': row.token_name,
+        'token_hash': row.token_hash,
+        'created_at': row.created_at,
+        'last_used_at': row.last_used_at,
+        'expires_at': row.expires_at,
+        'creator_user_hash': row.creator_user_hash,
+        'service_account_user_id': row.service_account_user_id,
+    }
+
+
+@metrics_lib.time_me
 def get_service_account_creator(
         service_account_user_id: str) -> Optional[models.User]:
     """Return the creator of a service account, if the creator still exists."""
-    engine = _db_manager.get_engine()
-    with orm.Session(engine) as session:
-        query = session.query(
-            service_account_token_table.c.creator_user_hash).filter_by(
-                service_account_user_id=service_account_user_id)
-        row = query.distinct().one_or_none()
-    if row is None:
+    token_row = get_defining_service_account_token(service_account_user_id)
+    if token_row is None:
         return None
-    return get_user(row.creator_user_hash)
+    return get_user(token_row['creator_user_hash'])
 
 
 @metrics_lib.time_me
@@ -3893,6 +4084,19 @@ def delete_service_account_token(token_id: str) -> bool:
             token_id=token_id).delete()
         session.commit()
     return result > 0
+
+
+@db_retries.retry
+@metrics_lib.time_me
+def delete_service_account_tokens_of_principal(
+        service_account_user_id: str) -> int:
+    """Delete every token that acts as `service_account_user_id`."""
+    engine = _db_manager.get_engine()
+    with orm.Session(engine) as session:
+        result = session.query(service_account_token_table).filter_by(
+            service_account_user_id=service_account_user_id).delete()
+        session.commit()
+    return result
 
 
 @metrics_lib.time_me

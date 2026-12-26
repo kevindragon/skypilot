@@ -41,8 +41,8 @@ import tempfile
 import time
 import traceback
 import typing
-from typing import (Any, Callable, Dict, Generator, List, Optional, Set, Tuple,
-                    TypeVar, Union)
+from typing import (Any, Callable, Dict, Generator, Iterable, List, Optional,
+                    Set, Tuple, TypeVar, Union)
 import urllib.parse
 
 import click
@@ -195,7 +195,10 @@ def _write_ssh_config_for_cluster(handle: Any, credentials: Dict[str, Any],
             '-o UserKnownHostsFile=/dev/null '
             '-o IdentitiesOnly=yes '
             '-W \'[%h]:%p\' '
-            f'{handle.ssh_user}@127.0.0.1 '
+            # ssh_user comes from `whoami` in the pod image; new clusters
+            # reject shell syntax at the source, but quote here too for
+            # clusters launched before that fix.
+            f'{shlex.quote(handle.ssh_user)}@127.0.0.1 '
             '-o ProxyCommand='
             # TODO(zhwu): write the template to a temp file, don't use
             # the one in skypilot repo, to avoid changing the file when
@@ -421,8 +424,8 @@ def _note_other_workspaces(noun: str,
 def _service_down_targets(names: List[str], apply_to_all: bool, is_pool: bool,
                           workspace_id: Optional[str]) -> Optional[List[Any]]:
     """The services or pools `down` reaches, as the server picks them: -a and
-    patterns stay in the workspace, and -a takes only the caller's own unless
-    they are an admin. None when they cannot be listed or scoped."""
+    patterns stay in the workspace and take only the caller's own unless they
+    are an admin. None when they cannot be listed or scoped."""
     if workspace_id is None:
         return None
     try:
@@ -435,8 +438,9 @@ def _service_down_targets(names: List[str], apply_to_all: bool, is_pool: bool,
     except Exception as e:  # pylint: disable=broad-except
         logger.debug(f'Cannot list what down reaches: {e}')
         return None
-    # Status reports None for a workspace the caller cannot read, so key
-    # presence cannot tell a controller older than the field apart.
+    # Older servers report None for a workspace the caller cannot read (newer
+    # ones leave the record out), so key presence cannot tell a controller
+    # older than the field apart.
     if records and all(r.get('workspace') is None for r in records):
         # The server does not scope these either.
         return None
@@ -447,28 +451,42 @@ def _service_down_targets(names: List[str], apply_to_all: bool, is_pool: bool,
         if '*' in name
     ]
 
-    def _selected(candidates: List[Any]) -> List[Any]:
+    def _matched(candidates: List[Any]) -> List[Any]:
         if apply_to_all:
-            if caller.get('role') == 'admin':
-                return candidates
-            return [r for r in candidates if r.get('user_hash') == caller['id']]
+            return candidates
         return [
             r for r in candidates if r['name'] not in exact_names and any(
                 p.fullmatch(r['name']) for p in patterns)
         ]
 
+    def _owned(r: Any) -> bool:
+        return caller.get('role') == 'admin' or r.get(
+            'user_hash') == caller['id']
+
+    def _selected(candidates: List[Any]) -> List[Any]:
+        return [r for r in _matched(candidates) if _owned(r)]
+
+    noun = 'pool' if is_pool else 'service'
     unknown = _selected([r for r in records if r.get('workspace') is None])
     if unknown:
-        noun = 'pool' if is_pool else 'service'
         click.echo(f'Skipping {noun}s whose workspace is unknown or not '
                    f'readable (name them to tear them down): '
                    f'{", ".join(r["name"] for r in unknown)}')
     _note_other_workspaces(
-        'pool' if is_pool else 'service',
-        _selected([r for r in records if r.get('workspace') is not None]),
+        noun, _selected([r for r in records if r.get('workspace') is not None]),
         workspace_id)
-    return [r for r in records if r['name'] in exact_names] + _selected(
-        _in_workspace(records, workspace_id))
+    matched = _matched(_in_workspace(records, workspace_id))
+    skipped = [r for r in matched if not _owned(r)]
+    if skipped:
+        unrecorded = sum(r.get('user_hash') is None for r in skipped)
+        extra = (f' ({unrecorded} with no recorded creator; an admin can tear '
+                 f'{"them" if unrecorded > 1 else "it"} down)'
+                 if unrecorded else '')
+        click.echo(f'Skipped {len(skipped)} {noun}'
+                   f'{"s" if len(skipped) > 1 else ""} not owned by you'
+                   f'{extra}.')
+    return [r for r in records if r['name'] in exact_names
+           ] + [r for r in matched if _owned(r)]
 
 
 def _down_names(targets: List[Any], names: List[str]) -> List[str]:
@@ -4579,6 +4597,42 @@ def _show_gpus_impl(
 
         return ', '.join([format_number(n) for n in lst])
 
+    def _group_gpu_parts(
+        names: Iterable[str],
+        parts: Dict[str, Tuple[str,
+                               Optional[float]]]) -> List[Tuple[str, bool]]:
+        """Orders GPU names so that each part follows its parent.
+
+        Args:
+            names: The GPU names.
+            parts: The (parent, fraction) of each name that is a part of
+                another GPU.
+
+        Returns:
+            (name, is_part) pairs. A parent that is not in names, e.g., a GPU
+            whose every unit is split into parts, is added before its parts.
+            Parts with a larger fraction come first, and parts without a
+            fraction last.
+        """
+        children: Dict[str, List[str]] = collections.defaultdict(list)
+        top_level = set()
+        for name in names:
+            if name in parts:
+                children[parts[name][0]].append(name)
+            else:
+                top_level.add(name)
+        ordered = []
+        for name in sorted(top_level | set(children)):
+            ordered.append((name, False))
+            ordered.extend((part, True)
+                           for part in sorted(children[name],
+                                              key=lambda part:
+                                              (-(parts[part][1] or 0), part)))
+        return ordered
+
+    def _gpu_part_label(name: str, qty: str) -> str:
+        return f'{qty} ({name})'
+
     # TODO(zhwu,romilb): We should move most of these kubernetes related
     # queries into the backend, especially behind the server.
     def _get_kubernetes_realtime_gpu_tables(
@@ -4626,6 +4680,8 @@ def _show_gpus_impl(
         # Stores per-GPU totals as [ready_capacity, available, not_ready].
         total_gpu_info: Dict[str, List[int]] = collections.defaultdict(
             lambda: [0, 0, 0])
+        # The (parent, fraction) of each GPU that is a part of another GPU.
+        gpu_parts: Dict[str, Tuple[str, Optional[float]]] = {}
         all_nodes_info = []
 
         # display an aggregated table for all contexts
@@ -4683,10 +4739,18 @@ def _show_gpus_impl(
                 # we can exclude GPUs on not ready nodes from the totals.
                 nodes_info = sdk.stream_and_get(
                     sdk.kubernetes_node_info(context=ctx))
+                # Show the display name configured on the API server, if any.
+                ctx_display_name = getattr(nodes_info, 'display_name', None)
+                if (isinstance(ctx_display_name, str) and ctx_display_name and
+                        not is_ssh):
+                    display_ctx = f'{ctx_display_name} ({ctx})'
                 context_not_ready_counts = _count_not_ready_gpus(nodes_info)
 
                 realtime_gpu_table = log_utils.create_table(
                     ['GPU', qty_header, 'UTILIZATION'])
+                # The QTY and UTILIZATION cells of each GPU.
+                gpu_rows: Dict[str, Tuple[str, str]] = {}
+                context_gpu_parts: Dict[str, Tuple[str, Optional[float]]] = {}
                 for realtime_gpu_availability in sorted(availability_list):
                     gpu_availability = models.RealtimeGpuAvailability(
                         *realtime_gpu_availability)
@@ -4709,27 +4773,47 @@ def _show_gpus_impl(
                         f'{available_qty} of {effective_capacity} free')
                     if not_ready_count > 0:
                         utilization += f' ({not_ready_count} not ready)'
-                    realtime_gpu_table.add_row([
-                        gpu_availability.gpu,
-                        _list_to_str(gpu_availability.counts),
-                        utilization,
-                    ])
                     gpu = gpu_availability.gpu
+                    qty = _list_to_str(gpu_availability.counts)
+                    if gpu_availability.parent is not None:
+                        context_gpu_parts[gpu] = (gpu_availability.parent,
+                                                  gpu_availability.fraction)
+                        # A part with a fraction is requested as that
+                        # fraction of its parent, or by its name.
+                        if gpu_availability.fraction is not None:
+                            qty = f'{gpu_availability.fraction}'
+                    gpu_rows[gpu] = (qty, utilization)
                     # we want total, so skip permission denied.
                     if effective_capacity > 0 or not_ready_count > 0:
                         total_gpu_info[gpu][0] += effective_capacity
                         total_gpu_info[gpu][1] += available_for_totals
                         total_gpu_info[gpu][2] += not_ready_count
+                for gpu, is_part in _group_gpu_parts(gpu_rows,
+                                                     context_gpu_parts):
+                    qty, utilization = gpu_rows.get(gpu, ('', ''))
+                    if is_part:
+                        realtime_gpu_table.add_row(
+                            ['', _gpu_part_label(gpu, qty), utilization])
+                    else:
+                        realtime_gpu_table.add_row([gpu, qty, utilization])
+                gpu_parts.update(context_gpu_parts)
                 realtime_gpu_infos.append((display_ctx, realtime_gpu_table))
                 all_nodes_info.append((display_ctx, nodes_info))
         if num_filtered_contexts > 1:
             total_realtime_gpu_table = log_utils.create_table(
                 ['GPU', 'UTILIZATION'])
-            for gpu, stats in total_gpu_info.items():
-                not_ready = stats[2]
-                utilization = f'{stats[1]} of {stats[0]} free'
-                if not_ready > 0:
-                    utilization += f' ({not_ready} not ready)'
+            for gpu, is_part in _group_gpu_parts(total_gpu_info, gpu_parts):
+                utilization = ''
+                if gpu in total_gpu_info:
+                    stats = total_gpu_info[gpu]
+                    not_ready = stats[2]
+                    utilization = f'{stats[1]} of {stats[0]} free'
+                    if not_ready > 0:
+                        utilization += f' ({not_ready} not ready)'
+                if is_part:
+                    fraction = gpu_parts[gpu][1]
+                    gpu = '  ' + (_gpu_part_label(gpu, f'{fraction}')
+                                  if fraction is not None else gpu)
                 total_realtime_gpu_table.add_row([gpu, utilization])
         else:
             total_realtime_gpu_table = None
@@ -5597,6 +5681,10 @@ def gpus_list(
     the GPU available on a single node and the real-time availability of the
     GPU across all nodes in the Slurm cluster. Use ``-v`` to show per-partition
     accelerator details.
+
+    With ``-o json``, Kubernetes clusters and SSH Node Pools are listed like
+    in the table: every allowed context, each with its own entries (the
+    ``region`` field is the context), with or without ``--all-regions``.
 
     Definitions of certain fields:
 

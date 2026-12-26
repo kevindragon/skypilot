@@ -91,6 +91,7 @@ if sqlalchemy_deps.sqlalchemy_available():
     CLAIMED_LIVE_PREDICATE = _jobs_db.CLAIMED_LIVE_PREDICATE
     spot_table = _jobs_db.spot_table
     job_info_table = _jobs_db.job_info_table
+    job_info_tree_root = _jobs_db.job_info_tree_root
     api_access_token_table = _jobs_db.api_access_token_table
     ha_recovery_script_table = _jobs_db.ha_recovery_script_table
     job_events_table = _jobs_db.job_events_table
@@ -256,9 +257,9 @@ def _get_jobs_dict(r: 'row.RowMapping') -> Dict[str, Any]:
     # with tens of thousands of rows and a typical `fields` list, millions of
     # them, and the dominant cost of the whole queue. dict(r) materializes
     # only the columns the query actually selected, so the absent ones become
-    # ordinary dict misses. The two ambiguous columns below stay on the
-    # RowMapping: their Column keys are the only thing that disambiguates
-    # them, and there are just two of them per row.
+    # ordinary dict misses. The ambiguous spot_job_id columns below stay on
+    # the RowMapping: their Column keys are the only thing that
+    # disambiguates them (one pair → two gets per row).
     m = dict(r)
     return {
         '_job_id': m.get('job_id'),  # from spot table
@@ -316,6 +317,9 @@ def _get_jobs_dict(r: 'row.RowMapping') -> Dict[str, Any]:
         'cloud': m.get('cloud'),
         'region': m.get('region'),
         'zone': m.get('zone'),
+        # Per-task value on the spot row (NULL until that task launches).
+        'cluster_name_on_cloud': m.get('cluster_name_on_cloud'),
+        'accelerators': m.get('accelerators'),
         # Batch progress columns
         'is_batch': m.get('is_batch'),
         'batch_total_batches': m.get('batch_total_batches'),
@@ -798,7 +802,8 @@ def set_job_info_without_job_id(
         parent_job_id: Optional[int] = None,
         parent_task_id: Optional[int] = None,
         root_job_id: Optional[int] = None,
-        dynamic_task_index: Optional[int] = None) -> int:
+        dynamic_task_index: Optional[int] = None,
+        submission_request_id: Optional[str] = None) -> int:
     engine = _db_manager.get_engine()
     with orm.Session(engine) as session:
         if engine.dialect.name == db_utils.SQLAlchemyDialect.SQLITE.value:
@@ -830,6 +835,7 @@ def set_job_info_without_job_id(
             parent_job_id=parent_job_id,
             parent_task_id=parent_task_id,
             dynamic_task_index=dynamic_task_index,
+            submission_request_id=submission_request_id,
         )
 
         if engine.dialect.name == db_utils.SQLAlchemyDialect.SQLITE.value:
@@ -1700,8 +1706,10 @@ def _tree_root_expr() -> 'sqlalchemy.ColumnElement':
 
     A job launched from inside another managed job (a dynamic job group
     member) has its own spot_job_id but belongs, for listing purposes, to
-    the tree of its root. The queue pages and counts by this expression so
-    a group and everything launched under it stay on one page.
+    the tree of its root. The queue counts and orders by this expression so
+    a group and everything launched under it stay together. It falls back to
+    spot's id so a spot row without a job_info row is its own root; selecting
+    a page uses ``job_info_tree_root``, which the tree-root indexes cover.
     """
     return sqlalchemy.func.coalesce(job_info_table.c.root_job_id,
                                     spot_table.c.spot_job_id)
@@ -1809,8 +1817,13 @@ def build_managed_jobs_with_filters_no_status_query(
     status_count: bool = False,
     infra_options: bool = False,
     status_expr: Optional['sqlalchemy.ColumnElement'] = None,
+    page_roots: bool = False,
 ) -> sqlalchemy.Select:
     """Build a query to get managed jobs from the database with filters.
+
+    page_roots selects each matching row's tree root (``job_info_tree_root``)
+    from job_info joined to spot, so a page can walk the tree-root indexes.
+    A spot row without a job_info row predates job_info and is not listed.
 
     status_expr is an optional SQLAlchemy expression used in place of the raw
     ``spot.status`` column whenever a user-facing status is needed (the
@@ -1821,8 +1834,8 @@ def build_managed_jobs_with_filters_no_status_query(
     job_ids keeps only those jobs' own rows. tree_root_ids keeps only the
     rows of the trees rooted at those ids (the roots' tasks and every job
     launched under them). The ids must be tree roots; see
-    ``get_tree_root_ids``. Pagination passes the roots on the current page,
-    and the tree lookup (``include_tree``) passes the requested jobs' roots.
+    ``get_tree_root_ids``. The tree lookup (``include_tree``) passes the
+    requested jobs' roots.
     See the module comment above ``_tree_root_expr`` for the whole picture.
 
     submitted_after / submitted_before are epoch seconds and restrict the
@@ -1857,6 +1870,8 @@ def build_managed_jobs_with_filters_no_status_query(
     elif infra_options:
         query = sqlalchemy.select(job_info_table.c.cloud,
                                   job_info_table.c.region).distinct()
+    elif page_roots:
+        query = sqlalchemy.select(job_info_tree_root().label('tree_root'))
     else:
         query = sqlalchemy.select(
             spot_table,
@@ -1865,10 +1880,17 @@ def build_managed_jobs_with_filters_no_status_query(
             _batch_progress_subquery.c.batch_total_batches,
             _batch_progress_subquery.c.batch_completed_batches,
         )
-    query = query.select_from(
-        spot_table.outerjoin(
-            job_info_table,
-            spot_table.c.spot_job_id == job_info_table.c.spot_job_id).outerjoin(
+    if page_roots:
+        query = query.select_from(
+            job_info_table.join(
+                spot_table,
+                spot_table.c.spot_job_id == job_info_table.c.spot_job_id))
+    else:
+        query = query.select_from(
+            spot_table.outerjoin(
+                job_info_table,
+                spot_table.c.spot_job_id == job_info_table.c.spot_job_id).
+            outerjoin(
                 _batch_progress_subquery,
                 spot_table.c.spot_job_id == _batch_progress_subquery.c.job_id))
     if skip_finished:
@@ -1888,10 +1910,13 @@ def build_managed_jobs_with_filters_no_status_query(
                 )).distinct())
         query = query.where(
             spot_table.c.spot_job_id.in_(non_terminal_job_ids_subquery))
-    if not count_only and not status_count and not infra_options and fields:
+    if (not count_only and not status_count and not infra_options and
+            not page_roots and fields):
         # Resolve requested field names to explicit ColumnElements from
         # the joined tables.
-        selected_columns = [_map_response_field_to_db_column(f) for f in fields]
+        selected_columns: List[Any] = [
+            _map_response_field_to_db_column(field) for field in fields
+        ]
         query = query.with_only_columns(*selected_columns)
     if job_ids is not None:
         query = query.where(spot_table.c.spot_job_id.in_(job_ids))
@@ -1959,12 +1984,14 @@ def build_managed_jobs_with_filters_query(
     count_only: bool = False,
     count_unique_jobs: bool = False,
     status_expr: Optional['sqlalchemy.ColumnElement'] = None,
+    page_roots: bool = False,
 ) -> sqlalchemy.Select:
     """Build a query to get managed jobs from the database with filters.
 
     See build_managed_jobs_with_filters_no_status_query for the meaning of
-    status_expr; here it is also used to match the ``statuses`` filter against
-    the refined status instead of the raw ``spot.status`` column.
+    page_roots and status_expr; status_expr is also used here to match the
+    ``statuses`` filter against the refined status instead of the raw
+    ``spot.status`` column.
     """
     query = build_managed_jobs_with_filters_no_status_query(
         fields=fields,
@@ -1982,6 +2009,7 @@ def build_managed_jobs_with_filters_query(
         count_only=count_only,
         count_unique_jobs=count_unique_jobs,
         status_expr=status_expr,
+        page_roots=page_roots,
     )
     if statuses is not None:
         status_col = (status_expr
@@ -2373,7 +2401,9 @@ def get_managed_jobs_with_filters(
     sort_order: Optional[str] = None,
     status_expr: Optional['sqlalchemy.ColumnElement'] = None,
     tree_root_ids: Optional[List[int]] = None,
-) -> Tuple[List[Dict[str, Any]], int]:
+    after_job_id: Optional[int] = None,
+    count_total: bool = True,
+) -> Tuple[List[Dict[str, Any]], Optional[int]]:
     """Get managed jobs from the database with filters.
 
     status_expr, when provided, is used to match the ``statuses`` filter
@@ -2402,36 +2432,44 @@ def get_managed_jobs_with_filters(
             'recovery_count', 'recoveries', 'resources', 'user_hash', 'user',
             'cloud', 'infra'.
         sort_order: Sort direction, 'asc' or 'desc'. Defaults to 'desc'.
+        after_job_id: With pagination, only the trees whose root comes after
+            this job id in job id order. The total ignores it. The caller
+            sorts by job id (see ``utils.check_queue_cursor``).
+        count_total: Whether to count the matching top-level jobs. The count
+            reads every matching row.
 
     Returns:
         A tuple containing
          - the list of managed jobs (all tasks for the paginated jobs)
-         - the total number of unique jobs (not tasks)
+         - the total number of unique jobs (not tasks), or None without
+           count_total
     """
     sort_field_map = _sort_field_map(status_expr)
 
     engine = _db_manager.get_engine()
 
-    # Count unique top-level jobs (tree roots), not tasks
-    count_query = build_managed_jobs_with_filters_query(
-        fields=None,
-        job_ids=job_ids,
-        tree_root_ids=tree_root_ids,
-        accessible_workspaces=accessible_workspaces,
-        workspace_match=workspace_match,
-        name_match=name_match,
-        pool_match=pool_match,
-        infra_match=infra_match,
-        user_hashes=user_hashes,
-        statuses=statuses,
-        skip_finished=skip_finished,
-        submitted_after=submitted_after,
-        submitted_before=submitted_before,
-        count_unique_jobs=True,
-        status_expr=status_expr,
-    )
-    with orm.Session(engine) as session:
-        total = session.execute(count_query).fetchone()[0]
+    total: Optional[int] = None
+    if count_total:
+        # Count unique top-level jobs (tree roots), not tasks
+        count_query = build_managed_jobs_with_filters_query(
+            fields=None,
+            job_ids=job_ids,
+            tree_root_ids=tree_root_ids,
+            accessible_workspaces=accessible_workspaces,
+            workspace_match=workspace_match,
+            name_match=name_match,
+            pool_match=pool_match,
+            infra_match=infra_match,
+            user_hashes=user_hashes,
+            statuses=statuses,
+            skip_finished=skip_finished,
+            submitted_after=submitted_after,
+            submitted_before=submitted_before,
+            count_unique_jobs=True,
+            status_expr=status_expr,
+        )
+        with orm.Session(engine) as session:
+            total = session.execute(count_query).fetchone()[0]
 
     # Pagination pages by tree so a group and its dynamic tasks share a page.
     # Two queries: the roots of the trees with a matching row, sorted and
@@ -2441,9 +2479,10 @@ def get_managed_jobs_with_filters(
         # Use GROUP BY instead of DISTINCT to allow ORDER BY on different
         # columns (PostgreSQL requires ORDER BY columns to be in SELECT list
         # when using DISTINCT).
-        # The builder gives task rows. Keep only each row's tree root, group
-        # so each tree is one unit, sort, slice: the page is a slice of trees.
-        tree_root = _tree_root_expr()
+        # Each matching row's tree root, grouped so each tree is one unit,
+        # sorted and sliced: the page is a slice of trees. In the default id
+        # order the slice and the cursor walk a tree-root index.
+        tree_root = job_info_tree_root()
         job_ids_subquery = build_managed_jobs_with_filters_query(
             fields=None,
             job_ids=job_ids,
@@ -2459,7 +2498,8 @@ def get_managed_jobs_with_filters(
             submitted_after=submitted_after,
             submitted_before=submitted_before,
             status_expr=status_expr,
-        ).with_only_columns(tree_root.label('tree_root')).group_by(tree_root)
+            page_roots=True,
+        ).group_by(tree_root)
 
         # Apply sorting to pagination query - this determines which trees
         # appear on each page. Use MAX aggregate for columns not in GROUP BY
@@ -2481,6 +2521,16 @@ def get_managed_jobs_with_filters(
             # Default sort: root id desc (newest top-level job first)
             job_ids_subquery = job_ids_subquery.order_by(tree_root.desc())
 
+        if after_job_id is not None:
+            # sort_order applies only with sort_by; without it the order is
+            # descending.
+            if sort_by and sort_order == 'asc':
+                job_ids_subquery = job_ids_subquery.where(
+                    tree_root > after_job_id)
+            else:
+                job_ids_subquery = job_ids_subquery.where(
+                    tree_root < after_job_id)
+
         job_ids_subquery = job_ids_subquery.offset(
             (page - 1) * limit).limit(limit)
 
@@ -2492,13 +2542,12 @@ def get_managed_jobs_with_filters(
         if not paginated_root_ids:
             return [], total
 
-        # Now get every row in those trees
+        # Now get every row in those trees. The page's roots were chosen from
+        # the caller's scope above, so this is the only tree constraint the
+        # final query needs, and the tree-root index serves it.
         query = build_managed_jobs_with_filters_query(
             fields=fields,
             job_ids=job_ids,
-            # The page's roots were chosen from the caller's scope above, so
-            # this is the only tree constraint the final query needs.
-            tree_root_ids=paginated_root_ids,
             accessible_workspaces=accessible_workspaces,
             workspace_match=workspace_match,
             name_match=name_match,
@@ -2507,8 +2556,10 @@ def get_managed_jobs_with_filters(
             user_hashes=user_hashes,
             statuses=statuses,
             skip_finished=skip_finished,
+            submitted_after=submitted_after,
+            submitted_before=submitted_before,
             status_expr=status_expr,
-        )
+        ).where(job_info_tree_root().in_(paginated_root_ids))
     else:
         # No pagination - get all jobs
         query = build_managed_jobs_with_filters_query(
@@ -2686,11 +2737,17 @@ def set_job_infra(job_id: int,
                   cloud: Optional[str] = None,
                   region: Optional[str] = None,
                   zone: Optional[str] = None,
-                  current_node_names: Optional[List[str]] = None) -> None:
-    """Update the infrastructure info for a job.
+                  current_node_names: Optional[List[str]] = None,
+                  cluster_name_on_cloud: Optional[str] = None,
+                  task_id: Optional[int] = None,
+                  accelerators: Optional[Dict[str, Union[int, float]]] = None,
+                  *,
+                  accelerators_set: bool = False) -> None:
+    """Update the infrastructure info for a job (and optional task).
 
-    This is called after a job is launched to record the cloud/region/zone
-    and node names for sorting, filtering, and dashboard display purposes.
+    This is called after a job is launched to record the cloud/region/zone,
+    cloud-side cluster name, and node names for sorting, filtering, and
+    dashboard display purposes.
 
     Args:
         job_id: The job ID to update.
@@ -2699,6 +2756,17 @@ def set_job_infra(job_id: int,
         zone: The zone (e.g., 'us-central1-a').
         current_node_names: List of current node names (head first) to merge
             into the existing lineage.
+        cluster_name_on_cloud: Provider-side cluster name (Grafana
+            ``var-cluster``). Written to the spot row for ``task_id`` so
+            finished tasks can still open Telemetry after the live handle
+            is torn down.
+        task_id: Task whose spot row should store per-task Telemetry fields.
+            Required to persist ``cluster_name_on_cloud`` / ``accelerators``;
+            when omitted, only job_info infra fields are updated.
+        accelerators: Launched accelerators dict (or ``None`` for known
+            CPU-only). Only written when ``accelerators_set`` is True so a
+            missing kwarg does not clear a previously stored value.
+        accelerators_set: Whether ``accelerators`` was explicitly provided.
     """
     engine = _db_manager.get_engine()
     with orm.Session(engine) as session:
@@ -2720,6 +2788,20 @@ def set_job_infra(job_id: int,
         if update_values:
             session.query(job_info_table).filter(
                 job_info_table.c.spot_job_id == job_id).update(update_values)
+        spot_update: Dict[Any, Any] = {}
+        if cluster_name_on_cloud is not None:
+            spot_update[
+                spot_table.c.cluster_name_on_cloud] = cluster_name_on_cloud
+        if accelerators_set:
+            # Store {} for known CPU-only so it differs from NULL (unset).
+            spot_update[spot_table.c.accelerators] = (accelerators
+                                                      if accelerators else {})
+        if spot_update and task_id is not None:
+            session.query(spot_table).filter(
+                sqlalchemy.and_(
+                    spot_table.c.spot_job_id == job_id,
+                    spot_table.c.task_id == task_id)).update(spot_update)
+        if update_values or (spot_update and task_id is not None):
             session.commit()
 
 
@@ -2905,6 +2987,16 @@ def set_api_access_token_id(job_id: int, token_id: str) -> None:
             })
         session.execute(upsert_stmt)
         session.commit()
+
+
+@db_retries.retry
+def get_submission_request_id(job_id: int) -> Optional[str]:
+    """The id of the request that created the job, if a launch request did."""
+    engine = _db_manager.get_engine()
+    with orm.Session(engine) as session:
+        return session.execute(
+            sqlalchemy.select(job_info_table.c.submission_request_id).where(
+                job_info_table.c.spot_job_id == job_id)).scalar()
 
 
 @db_retries.retry
@@ -5328,10 +5420,8 @@ def get_jobs_launched_from(
     if not job_ids:
         return []
     engine = _db_manager.get_engine()
-    roots = sqlalchemy.select(
-        sqlalchemy.func.coalesce(job_info_table.c.root_job_id,
-                                 job_info_table.c.spot_job_id)).where(
-                                     job_info_table.c.spot_job_id.in_(job_ids))
+    roots = sqlalchemy.select(job_info_tree_root()).where(
+        job_info_table.c.spot_job_id.in_(job_ids))
     with orm.Session(engine) as session:
         rows = session.execute(
             sqlalchemy.select(
